@@ -698,8 +698,6 @@
             doc,
             getDoc,
             setDoc,
-            arrayUnion,
-            arrayRemove,
             serverTimestamp
         } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 
@@ -854,11 +852,8 @@
 
     <script src="/socket.io/socket.io.js"></script>
     <script>
-        const SPORTS_JSON_URL = "https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/refs/heads/main/Sports_data.json";
         const CRICBUZZ_LIVE_API = "/api/cricbuzz-live";
-        const CRICBUZZ_DIRECT_FALLBACK = "https://cricbuzz-scraper-kkkw.onrender.com/matches/live";
         const FOOTBALL_LIVE_API = "/api/football/live";
-        const FOOTBALL_DIRECT_FALLBACK = "https://football-live-api-wm4o.onrender.com/api/matches/live";
         const FALLBACK_FLAG = "https://i.ibb.co/ymmmPBWw/1793782216727.jpg";
 
         const TEAM_COUNTRY_CODES = {
@@ -1285,20 +1280,10 @@
         async function loadCricbuzzLiveScores() {
             if (cat !== 'cricket') return;
             try {
-                let payload = null;
-                try {
-                    const res = await fetch(`${CRICBUZZ_LIVE_API}?t=${Date.now()}`, { cache: 'no-store' });
-                    if (res.ok) {
-                        const json = await res.json();
-                        payload = json && json.data ? json.data : json;
-                    }
-                } catch (_) {}
-
-                if (!payload || !Array.isArray(payload.groups)) {
-                    const directRes = await fetch(`${CRICBUZZ_DIRECT_FALLBACK}?t=${Date.now()}`, { cache: 'no-store' });
-                    if (!directRes.ok) return;
-                    payload = await directRes.json();
-                }
+                const res = await fetch(`${CRICBUZZ_LIVE_API}?t=${Date.now()}`, { cache: 'no-store' });
+                if (!res.ok) return;
+                const json = await res.json();
+                const payload = json && json.data ? json.data : json;
 
                 const list = [];
                 const groups = Array.isArray(payload.groups) ? payload.groups : [];
@@ -1350,27 +1335,10 @@
         async function loadFootballLiveScores() {
             if (cat !== 'football') return;
             try {
-                let parsedList = null;
-                try {
-                    const res = await fetch(`${FOOTBALL_LIVE_API}?timezone=Asia/Colombo&t=${Date.now()}`, { cache: 'no-store' });
-                    if (res.ok) {
-                        const json = await res.json();
-                        if (Array.isArray(json.matches)) {
-                            parsedList = json.matches;
-                        } else if (json?.data?.leagues) {
-                            parsedList = normalizeFootballPayload(json);
-                        }
-                    }
-                } catch (_) {}
-
-                if (!parsedList) {
-                    const directRes = await fetch(`${FOOTBALL_DIRECT_FALLBACK}?timezone=Asia/Colombo&t=${Date.now()}`, { cache: 'no-store' });
-                    if (!directRes.ok) return;
-                    const directJson = await directRes.json();
-                    parsedList = normalizeFootballPayload(directJson);
-                }
-
-                footballMatchesFlat = parsedList;
+                const res = await fetch(`${FOOTBALL_LIVE_API}?timezone=Asia/Colombo&t=${Date.now()}`, { cache: 'no-store' });
+                if (!res.ok) return;
+                const json = await res.json();
+                footballMatchesFlat = Array.isArray(json.matches) ? json.matches : normalizeFootballPayload(json);
                 renderTopLiveScoresRow();
             } catch (err) {
                 console.error('Football live scores error:', err);
@@ -1399,37 +1367,36 @@
 
         async function loadSportsFeed() {
             try {
-                const res = await fetch(`${SPORTS_JSON_URL}?t=${Date.now()}`, { cache: "no-store" });
-                if (!res.ok) throw new Error("Failed to fetch Sports_data.json");
-                const data = await res.json();
-                const allMatches = Array.isArray(data.matches) ? data.matches : [];
+                const tokenRes = await fetch('/api/feed-token?scope=sports-feed', { cache: 'no-store' });
+                if (!tokenRes.ok) throw new Error('Token error');
+                const tokenData = await tokenRes.json();
+                if (!tokenData.ok || !tokenData.feedUrl) throw new Error('Invalid token response');
 
-                categoryMatchesData = allMatches
-                    .filter(m => (m.Category || "other").trim().toLowerCase() === cat)
-                    .map((m, idx) => {
-                        const info = m.eventInfo || {};
-                        const team1 = info.teamA || m.event_name || "Team A";
-                        const team2 = info.teamB || "Team B";
-                        const title = m.event_name || `${team1} Vs ${team2}`;
-                        const rawSlug = `${cat}-${idx}-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
-                        return {
-                            id: rawSlug,
-                            title,
-                            team1,
-                            team2,
-                            team1Flag: info.teamAFlag || "",
-                            team2Flag: info.teamBFlag || "",
-                            eventName: info.eventName || m.Category || "Sports Event",
-                            startTime: info.startTime || "Scheduled Soon",
-                            status: (m.status || "").trim().toUpperCase(),
-                            streamsCount: Array.isArray(m.streams) ? m.streams.filter(s => s && s.stream_url).length : 0
-                        };
-                    });
+                const joinChar = tokenData.feedUrl.includes('?') ? '&' : '?';
+                const feedUrl = `${tokenData.feedUrl}${joinChar}category=${encodeURIComponent(cat)}&status=ALL`;
+
+                const res = await fetch(feedUrl, { cache: 'no-store' });
+                if (!res.ok) throw new Error('Failed to fetch sports feed');
+                const data = await res.json();
+                const list = Array.isArray(data.matches) ? data.matches : [];
+
+                categoryMatchesData = list.map(m => ({
+                    id: m.id,
+                    title: m.title || `${m.team1 || 'Team A'} Vs ${m.team2 || 'Team B'}`,
+                    team1: m.team1 || m.teamA || 'Team A',
+                    team2: m.team2 || m.teamB || 'Team B',
+                    team1Flag: m.team1Flag || m.flagA || '',
+                    team2Flag: m.team2Flag || m.flagB || '',
+                    eventName: m.eventName || m.category || 'Sports Event',
+                    startTime: m.startTime || 'Scheduled Soon',
+                    status: String(m.status || '').trim().toUpperCase(),
+                    streamsCount: Number(m.streamsCount || 0)
+                }));
 
                 renderMatches();
                 renderTopLiveScoresRow();
             } catch (err) {
-                console.error("Sports feed load error:", err);
+                console.error('Sports feed load error:', err);
                 document.getElementById('liveMatchesGrid').innerHTML = `
                     <div style="color: #9ca3af; grid-column: 1/-1; text-align: center; padding: 24px; background: rgba(20,20,28,0.45); border-radius: 14px; border: 1px solid var(--border-color);">
                         Unable to load live feed right now.
