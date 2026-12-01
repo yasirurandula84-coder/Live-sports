@@ -610,6 +610,36 @@
             100% { transform: scale(0.95); opacity: 0.8; }
         }
     </style>
+
+    <!-- Instant Auth State Hydration from Local Cache (Zero Flash on Refresh) -->
+    <script>
+        (function hydrateCategoryAuthImmediately() {
+            try {
+                const raw = localStorage.getItem('streamx_user');
+                if (!raw) return;
+                const profile = JSON.parse(raw);
+                if (!profile || (!profile.uid && !profile.name)) return;
+
+                window.__streamxHydratedCategoryUser = profile;
+                const applyNow = () => {
+                    const linkEl = document.getElementById('navAuthLink');
+                    const iconEl = document.getElementById('navAuthIcon');
+                    const labelEl = document.getElementById('navAuthLabel');
+                    if (linkEl) linkEl.href = '/profile';
+                    if (iconEl) iconEl.className = 'fa-solid fa-user-check';
+                    if (labelEl) {
+                        labelEl.textContent = profile.name || 'Profile';
+                        if (profile.nameColor) labelEl.style.color = profile.nameColor;
+                    }
+                };
+                if (document.readyState === 'loading') {
+                    document.addEventListener('DOMContentLoaded', applyNow, { once: true });
+                } else {
+                    applyNow();
+                }
+            } catch (e) {}
+        })();
+    </script>
 </head>
 <body>
 
@@ -621,7 +651,7 @@
         <ul class="nav-links">
             <li><a href="/"><i class="fa-solid fa-house"></i> Home</a></li>
             <li>
-                <a href="/profile.html" class="nav-profile-badge" id="navAuthLink">
+                <a href="/profile" class="nav-profile-badge" id="navAuthLink">
                     <i class="fa-solid fa-right-to-bracket" id="navAuthIcon"></i>
                     <span id="navAuthLabel">Sign In</span>
                 </a>
@@ -715,7 +745,28 @@
         const auth = getAuth(app);
         const db = getFirestore(app);
 
-        let currentMember = null;
+        function readCachedUser() {
+            try {
+                const raw = localStorage.getItem('streamx_user');
+                if (!raw) return null;
+                const parsed = JSON.parse(raw);
+                return (parsed && (parsed.uid || parsed.name)) ? parsed : null;
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function writeCachedUser(profile) {
+            try {
+                if (!profile || !profile.uid) {
+                    localStorage.removeItem('streamx_user');
+                    return;
+                }
+                localStorage.setItem('streamx_user', JSON.stringify(profile));
+            } catch (e) {}
+        }
+
+        let currentMember = readCachedUser();
 
         function updateNavAuthUi(profile) {
             const linkEl = document.getElementById('navAuthLink');
@@ -724,7 +775,7 @@
             if (!linkEl || !iconEl || !labelEl) return;
 
             if (profile && (profile.uid || profile.name)) {
-                linkEl.href = '/profile.html';
+                linkEl.href = '/profile';
                 iconEl.className = 'fa-solid fa-user-check';
                 labelEl.textContent = profile.name || 'Profile';
                 labelEl.style.color = profile.nameColor || '#ffffff';
@@ -734,6 +785,10 @@
                 labelEl.textContent = 'Sign In';
                 labelEl.style.color = '#ffffff';
             }
+        }
+
+        if (currentMember) {
+            updateNavAuthUi(currentMember);
         }
 
         async function syncRemindersFromFirestore(uid, firestoreReminders = []) {
@@ -761,12 +816,7 @@
 
         window.isUserSignedInForReminder = function () {
             if (auth.currentUser || (currentMember && currentMember.uid)) return true;
-            try {
-                const cached = JSON.parse(localStorage.getItem('streamx_user') || 'null');
-                return Boolean(cached && cached.uid);
-            } catch (e) {
-                return false;
-            }
+            return Boolean(readCachedUser()?.uid);
         };
 
         window.persistReminderToFirestore = async function (matchId, matchTitle, isAdded) {
@@ -800,13 +850,10 @@
                     updatedAt: serverTimestamp()
                 }, { merge: true });
 
-                try {
-                    const cached = JSON.parse(localStorage.getItem('streamx_user') || 'null') || {};
-                    if (cached.uid === uid) {
-                        cached.reminders = filtered;
-                        localStorage.setItem('streamx_user', JSON.stringify(cached));
-                    }
-                } catch (e) {}
+                const cached = readCachedUser();
+                if (cached && cached.uid === uid) {
+                    writeCachedUser({ ...cached, reminders: filtered });
+                }
             } catch (err) {
                 console.warn('[Firestore] Reminder sync error:', err.message);
             }
@@ -815,6 +862,7 @@
         onAuthStateChanged(auth, async (user) => {
             if (!user) {
                 currentMember = null;
+                writeCachedUser(null);
                 updateNavAuthUi(null);
                 return;
             }
@@ -825,14 +873,13 @@
                 nameColor: '#38bdf8'
             };
 
-            try {
-                const cached = JSON.parse(localStorage.getItem('streamx_user') || 'null');
-                if (cached && cached.uid === user.uid) {
-                    profile = { ...profile, ...cached };
-                }
-            } catch (e) {}
+            const cached = readCachedUser();
+            if (cached && cached.uid === user.uid) {
+                profile = { ...profile, ...cached };
+            }
 
             currentMember = profile;
+            writeCachedUser(profile);
             updateNavAuthUi(profile);
 
             try {
@@ -840,7 +887,7 @@
                 if (snap.exists()) {
                     const data = snap.data() || {};
                     currentMember = { ...profile, ...data, uid: user.uid };
-                    localStorage.setItem('streamx_user', JSON.stringify(currentMember));
+                    writeCachedUser(currentMember);
                     updateNavAuthUi(currentMember);
                     await syncRemindersFromFirestore(user.uid, data.reminders || []);
                 }
