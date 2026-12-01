@@ -29,8 +29,10 @@ function isAuthorizedAdmin(req) {
     return Boolean(provided && provided === ADMIN_STATS_KEY);
 }
 
+const SPORTS_FEED_URL = 'https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/refs/heads/main/Sports_data.json';
 const TAPMAD_PLAYLIST_URL = 'http://2nd.sm-monirul.top/@sm_iptv_bd/exp.php?tapmad=getPlaylist&sm=.m3u';
 let tapmadCache = { data: null, expiresAt: 0 };
+let sportsFeedCache = { data: null, expiresAt: 0 };
 const approvedStreamUrls = new Set();
 
 const CRICBUZZ_API_URL = (process.env.CRICBUZZ_API_URL || 'https://cricbuzz-scraper-kkkw.onrender.com').replace(/\/+$/, '');
@@ -59,6 +61,69 @@ function hasAllowedReferer(req) {
     } catch (e) {
         return false;
     }
+}
+
+function isSiteRequest(req) {
+    const fetchSite = (req.get('sec-fetch-site') || '').toLowerCase();
+    if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'same-site') {
+        return false;
+    }
+
+    const origin = (req.get('origin') || '').trim();
+    const referer = (req.get('referer') || '').trim();
+
+    const checkUrlHost = (rawUrl) => {
+        if (!rawUrl) return false;
+        try {
+            const host = (new URL(rawUrl).hostname || '').toLowerCase();
+            return ALLOWED_STREAM_HOSTS.includes(host);
+        } catch (e) {
+            return false;
+        }
+    };
+
+    return checkUrlHost(origin) || checkUrlHost(referer);
+}
+
+// One-Time Temporary Token Registry (30s TTL, single-use)
+const FEED_TOKEN_TTL_MS = 30 * 1000;
+const feedTokenRegistry = new Map();
+
+function cleanupFeedTokens() {
+    const now = Date.now();
+    for (const [token, entry] of feedTokenRegistry.entries()) {
+        if (entry.used || now > entry.expiresAt) {
+            feedTokenRegistry.delete(token);
+        }
+    }
+}
+
+function createOneTimeFeedToken(scope = 'sports-feed') {
+    cleanupFeedTokens();
+    const token = crypto.randomBytes(24).toString('hex');
+    feedTokenRegistry.set(token, {
+        scope,
+        expiresAt: Date.now() + FEED_TOKEN_TTL_MS,
+        used: false
+    });
+    return token;
+}
+
+function consumeOneTimeFeedToken(token, expectedScope = 'sports-feed') {
+    cleanupFeedTokens();
+    const cleanToken = String(token || '').trim();
+    if (!cleanToken) return false;
+
+    const entry = feedTokenRegistry.get(cleanToken);
+    if (!entry) return false;
+    if (entry.used || Date.now() > entry.expiresAt || entry.scope !== expectedScope) {
+        feedTokenRegistry.delete(cleanToken);
+        return false;
+    }
+
+    entry.used = true;
+    feedTokenRegistry.delete(cleanToken);
+    return true;
 }
 
 const STREAM_TOKEN_SECRET = process.env.STREAM_TOKEN_SECRET || crypto.randomBytes(32).toString('hex');
@@ -150,6 +215,63 @@ async function getMatchesDataFromGitHub() {
         console.error('Error fetching matches from GitHub:', error);
         return {};
     }
+}
+
+async function getAllSportsFeedNormalized() {
+    const now = Date.now();
+    if (sportsFeedCache.data && now < sportsFeedCache.expiresAt) {
+        return sportsFeedCache.data;
+    }
+
+    const response = await fetch(SPORTS_FEED_URL, {
+        headers: { 'Accept': 'application/json' },
+        signal: AbortSignal.timeout(15000)
+    });
+
+    if (!response.ok) {
+        throw new Error(`Upstream sports feed returned ${response.status}`);
+    }
+
+    const payload = await response.json();
+    const all = Array.isArray(payload.matches) ? payload.matches : [];
+
+    const normalized = all.map((m, idx) => {
+        const cat = (m.Category || 'other').trim().toLowerCase();
+        const status = (m.status || '').trim().toUpperCase();
+        const info = m.eventInfo || {};
+        const team1 = info.teamA || m.event_name || 'Team A';
+        const team2 = info.teamB || 'Team B';
+        const title = m.event_name || `${team1} Vs ${team2}`;
+        const rawSlug = `${cat}-${idx}-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+        const streamsCount = Array.isArray(m.streams)
+            ? m.streams.filter(s => s && s.stream_url).length
+            : 0;
+
+        return {
+            id: rawSlug,
+            category: cat,
+            status,
+            title,
+            team1,
+            team2,
+            teamA: team1,
+            teamB: team2,
+            team1Flag: info.teamAFlag || '',
+            team2Flag: info.teamBFlag || '',
+            flagA: info.teamAFlag || '',
+            flagB: info.teamBFlag || '',
+            eventName: info.eventName || m.Category || 'Sports Event',
+            startTime: info.startTime || 'Scheduled Soon',
+            streamsCount
+        };
+    });
+
+    sportsFeedCache = {
+        data: normalized,
+        expiresAt: now + 20 * 1000
+    };
+
+    return normalized;
 }
 
 function parseM3uPlaylist(rawText) {
@@ -254,6 +376,60 @@ app.get('/ranking', (req, res) => {
 
 app.get('/admin-views', (req, res) => {
     res.sendFile(path.join(__dirname, 'public', 'admin-views.html'));
+});
+
+// --- Site-Only One-Time Temporary Token & Protected Sports Feed ---
+app.get('/api/feed-token', (req, res) => {
+    if (!isSiteRequest(req)) {
+        return res.status(403).json({ ok: false, error: 'Forbidden' });
+    }
+
+    const scope = String(req.query.scope || 'sports-feed').trim().toLowerCase() || 'sports-feed';
+    const token = createOneTimeFeedToken(scope);
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    return res.json({
+        ok: true,
+        feedUrl: `/api/sports-feed?token=${encodeURIComponent(token)}`,
+        expiresIn: Math.floor(FEED_TOKEN_TTL_MS / 1000)
+    });
+});
+
+app.get('/api/sports-feed', async (req, res) => {
+    if (!isSiteRequest(req)) {
+        return res.status(403).json({ ok: false, error: 'Forbidden' });
+    }
+
+    const valid = consumeOneTimeFeedToken(req.query.token, 'sports-feed');
+    if (!valid) {
+        return res.status(403).json({ ok: false, error: 'Invalid or expired token' });
+    }
+
+    const requestedCategory = String(req.query.category || '').trim().toLowerCase();
+    const requestedStatus = String(req.query.status || '').trim().toUpperCase();
+
+    try {
+        const allItems = await getAllSportsFeedNormalized();
+        const matches = allItems.filter(item => {
+            const catOk = !requestedCategory || requestedCategory === 'all' || item.category === requestedCategory;
+            const statusOk = !requestedStatus || requestedStatus === 'ALL' || item.status === requestedStatus;
+            return catOk && statusOk;
+        });
+
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        return res.json({ ok: true, matches });
+    } catch (error) {
+        console.error('[SPORTS-FEED] Error:', error.message);
+        if (sportsFeedCache.data) {
+            const fallbackMatches = sportsFeedCache.data.filter(item => {
+                const catOk = !requestedCategory || requestedCategory === 'all' || item.category === requestedCategory;
+                const statusOk = !requestedStatus || requestedStatus === 'ALL' || item.status === requestedStatus;
+                return catOk && statusOk;
+            });
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+            return res.json({ ok: true, matches: fallbackMatches, stale: true });
+        }
+        return res.status(502).json({ ok: false, error: 'Failed to load matches' });
+    }
 });
 
 app.get('/api/admin/views-stats', (req, res) => {
@@ -452,6 +628,14 @@ app.get('/api/cricbuzz-rankings', async (req, res) => {
 });
 
 app.get('/api/tapmad-playlist', async (req, res) => {
+    if (!isSiteRequest(req)) {
+        return res.status(403).json({
+            ok: false,
+            error: 'Forbidden',
+            channels: []
+        });
+    }
+
     const now = Date.now();
     if (tapmadCache.data && now < tapmadCache.expiresAt) {
         return res.json(tapmadCache.data);
