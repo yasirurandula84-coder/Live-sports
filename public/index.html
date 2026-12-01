@@ -1774,7 +1774,6 @@
             backdrop.classList.toggle("open", Boolean(open));
         }
 
-        const SPORTS_JSON_URL = "https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/refs/heads/main/Sports_data.json";
         const FALLBACK_FLAG = "https://i.ibb.co/ymmmPBWw/1793782216727.jpg";
 
         const TEAM_COUNTRY_CODES = {
@@ -1971,39 +1970,20 @@
 
         async function loadLiveCricketMatches() {
             try {
-                const res = await fetch(`${SPORTS_JSON_URL}?t=${Date.now()}`, { cache: 'no-store' });
+                const tokenRes = await fetch('/api/feed-token', { cache: 'no-store' });
+                if (!tokenRes.ok) throw new Error('Token error');
+                const tokenData = await tokenRes.json();
+                if (!tokenData.ok || !tokenData.feedUrl) throw new Error('Invalid token response');
+
+                const res = await fetch(tokenData.feedUrl, { cache: 'no-store' });
                 if (!res.ok) throw new Error('Feed error');
                 const data = await res.json();
-                const all = Array.isArray(data.matches) ? data.matches : [];
 
-                liveCricketMatches = all
-                    .map((m, idx) => ({ m, idx }))
-                    .filter(({ m }) => {
-                        const cat = (m.Category || '').trim().toLowerCase();
-                        const status = (m.status || '').trim().toUpperCase();
-                        return cat === 'cricket' && status === 'LIVE';
-                    })
-                    .map(({ m, idx }) => {
-                        const info = m.eventInfo || {};
-                        const teamA = info.teamA || m.event_name || 'Team A';
-                        const teamB = info.teamB || 'Team B';
-                        const title = m.event_name || `${teamA} Vs ${teamB}`;
-                        const rawSlug = `cricket-${idx}-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
-                        return {
-                            id: rawSlug,
-                            title,
-                            teamA,
-                            teamB,
-                            flagA: info.teamAFlag || '',
-                            flagB: info.teamBFlag || '',
-                            eventName: info.eventName || 'Cricket',
-                            streamsCount: Array.isArray(m.streams) ? m.streams.filter(s => s && s.stream_url).length : 0
-                        };
-                    });
-
+                liveCricketMatches = Array.isArray(data.matches) ? data.matches : [];
                 renderLiveCricket();
             } catch (e) {
-                document.getElementById('liveCricketGrid').innerHTML = `<div class="cricket-match-card" style="grid-column: 1/-1; text-align: center; color: #9ca3af;">Unable to load live cricket matches right now.</div>`;
+                document.getElementById('liveCricketGrid').innerHTML =
+                    `<div class="cricket-match-card" style="grid-column: 1/-1; text-align: center; color: #9ca3af;">Unable to load live cricket matches right now.</div>`;
             }
         }
 
