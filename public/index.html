@@ -1142,6 +1142,40 @@
             100% { transform: scale(0.95); opacity: 0.8; }
         }
     </style>
+
+    <!-- Instant Auth State Hydration from Local Cache (Zero Flash on Refresh) -->
+    <script>
+        (function hydrateAuthNavImmediately() {
+            try {
+                const raw = localStorage.getItem('streamx_user');
+                if (!raw) return;
+                const profile = JSON.parse(raw);
+                if (!profile || (!profile.uid && !profile.email && !profile.name)) return;
+
+                window.__streamxHydratedProfile = profile;
+                const applyNow = () => {
+                    const signInBtn = document.getElementById('navSignInBtn');
+                    const userPill = document.getElementById('navUserPill');
+                    const userAvatar = document.getElementById('navUserAvatar');
+                    const userNameEl = document.getElementById('navUserName');
+                    if (signInBtn) signInBtn.style.display = 'none';
+                    if (userPill) userPill.style.display = 'inline-flex';
+                    if (userNameEl) {
+                        userNameEl.textContent = profile.name || 'Member';
+                        if (profile.nameColor) userNameEl.style.color = profile.nameColor;
+                    }
+                    if (userAvatar && profile.avatar) {
+                        userAvatar.src = profile.avatar;
+                    }
+                };
+                if (document.readyState === 'loading') {
+                    document.addEventListener('DOMContentLoaded', applyNow, { once: true });
+                } else {
+                    applyNow();
+                }
+            } catch (e) {}
+        })();
+    </script>
 </head>
 <body>
 
@@ -1453,6 +1487,10 @@
             }
         }
 
+        if (window.__streamxHydratedProfile) {
+            renderNavbarAuthState(window.__streamxHydratedProfile);
+        }
+
         async function loadOrCreateUserDoc(firebaseUser, customDisplayName = '') {
             const userRef = doc(db, 'users', firebaseUser.uid);
             const snap = await getDoc(userRef);
@@ -1521,12 +1559,13 @@
                 return;
             }
 
+            const cached = window.__streamxHydratedProfile;
             syncUserCache({
                 uid: firebaseUser.uid,
                 email: firebaseUser.email || '',
-                name: firebaseUser.displayName || (firebaseUser.email ? firebaseUser.email.split('@')[0] : 'Member'),
-                nameColor: '#38bdf8',
-                avatar: firebaseUser.photoURL || FALLBACK_AVATAR,
+                name: (cached && cached.uid === firebaseUser.uid && cached.name) || firebaseUser.displayName || (firebaseUser.email ? firebaseUser.email.split('@')[0] : 'Member'),
+                nameColor: (cached && cached.uid === firebaseUser.uid && cached.nameColor) || '#38bdf8',
+                avatar: (cached && cached.uid === firebaseUser.uid && cached.avatar) || firebaseUser.photoURL || FALLBACK_AVATAR,
                 verified: true
             });
 
@@ -1975,7 +2014,10 @@
                 const tokenData = await tokenRes.json();
                 if (!tokenData.ok || !tokenData.feedUrl) throw new Error('Invalid token response');
 
-                const res = await fetch(tokenData.feedUrl, { cache: 'no-store' });
+                const joinChar = tokenData.feedUrl.includes('?') ? '&' : '?';
+                const feedUrl = `${tokenData.feedUrl}${joinChar}category=cricket&status=LIVE`;
+
+                const res = await fetch(feedUrl, { cache: 'no-store' });
                 if (!res.ok) throw new Error('Feed error');
                 const data = await res.json();
 
